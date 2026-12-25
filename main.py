@@ -7,7 +7,7 @@ SUPPORT_TOKEN = "9225400056:AAFvhY_RNF-xUnGavRRkTJhTgEcAxyD47kM"
 ADMIN_ID = 1466471916        # Твой Telegram ID
 GROUP_ID = -1005663912319   # ID закрытой группы с заявками
 
-API = "https://telegram.org" + SUPPORT_TOKEN + "/"
+API = "https://" + "api.telegram.org/bot" + SUPPORT_TOKEN + "/"
 
 session = requests.Session()
 
@@ -30,6 +30,7 @@ db.commit()
 admin_state = {}
 active_client_id = None
 
+
 def api(method, data=None):
     r = session.post(API + method, json=data or {}, timeout=(15, 45))
     r.raise_for_status()
@@ -38,11 +39,13 @@ def api(method, data=None):
         raise RuntimeError(res)
     return res["result"]
 
+
 def send(chat_id, text, keyboard=None):
     data = {"chat_id": chat_id, "text": text}
     if keyboard:
         data["reply_markup"] = {"keyboard": keyboard, "resize_keyboard": True}
     return api("sendMessage", data)
+
 
 def parse_forwarded_order(text):
     try:
@@ -79,6 +82,7 @@ def parse_forwarded_order(text):
         print("Ошибка парсинга заявки:", e)
         return None
 
+
 def format_order(order_id):
     row = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
     if not row:
@@ -93,6 +97,7 @@ def format_order(order_id):
         f"Пожелания: {row[7]}"
     )
     return text, row[1]
+
 
 def forward_media_to_user(target_id, msg, prefix=""):
     caption = f"{prefix}{msg.get('caption', '')}".strip()
@@ -109,6 +114,7 @@ def forward_media_to_user(target_id, msg, prefix=""):
         api("sendVoice", {"chat_id": target_id, "voice": file_id, "caption": caption})
         return True
     return False
+
 
 def handle_message(msg):
     global active_client_id
@@ -257,4 +263,3 @@ def handle_message(msg):
                     send(ADMIN_ID, f"🔔 Клиент @{username or 'без_ника'} [ID:{chat_id}] открыл чат по заявке!\n\n{card}", [["✏️ Изменить заказ", "📋 Показать заказ"]])
                 else:
                     send(chat_id, f"Здравствуйте! Чат по заявке №{oid} открыт. Напишите ваше сообщение, менеджер скоро ответит:")
-                    send(ADMIN_ID, f"🔔 Клиент @{username or 'без_ника'} [ID:{chat_id}] перешёл по заявке №{oid}!\n(Перешли карточку заявки №{oid} из группы сюда, чтобы загрузить её в меню редактирования)")
