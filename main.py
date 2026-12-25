@@ -10,8 +10,8 @@ print("=== APEX ANDREY ===")
 # НАСТРОЙКИ
 # =========================
 
-TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_ТОКЕН_АНДРЕЯ")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+TOKEN = os.getenv("9225400056:AAFvhY_RNF-xUnGavRRkTJhTgEcAxyD47kM")
+ADMIN_ID = int(os.getenv("1466471916")
 
 API = f"https://api.telegram.org/bot{TOKEN}/"
 
