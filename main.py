@@ -7,7 +7,7 @@ SUPPORT_TOKEN = "9225400056:AAFvhY_RNF-xUnGavRRkTJhTgEcAxyD47kM"
 ADMIN_ID = 1466471916        # Твой Telegram ID
 GROUP_ID = -1005663912319   # ID закрытой группы с заявками
 
-API = f"https://telegram.org{SUPPORT_TOKEN}/"
+API = "https://telegram.org" + SUPPORT_TOKEN + "/"
 
 session = requests.Session()
 
@@ -30,7 +30,6 @@ db.commit()
 admin_state = {}
 active_client_id = None
 
-
 def api(method, data=None):
     r = session.post(API + method, json=data or {}, timeout=(15, 45))
     r.raise_for_status()
@@ -39,16 +38,13 @@ def api(method, data=None):
         raise RuntimeError(res)
     return res["result"]
 
-
 def send(chat_id, text, keyboard=None):
     data = {"chat_id": chat_id, "text": text}
     if keyboard:
         data["reply_markup"] = {"keyboard": keyboard, "resize_keyboard": True}
     return api("sendMessage", data)
 
-
 def parse_forwarded_order(text):
-    """Извлекает данные из пересланной заявки первого бота"""
     try:
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         order_id = int(lines[0].split("№")[1].strip())
@@ -83,7 +79,6 @@ def parse_forwarded_order(text):
         print("Ошибка парсинга заявки:", e)
         return None
 
-
 def format_order(order_id):
     row = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
     if not row:
@@ -99,9 +94,7 @@ def format_order(order_id):
     )
     return text, row[1]
 
-
 def forward_media_to_user(target_id, msg, prefix=""):
-    """Пересылает фото, документы или голосовые между админом и клиентом"""
     caption = f"{prefix}{msg.get('caption', '')}".strip()
     if "photo" in msg:
         file_id = msg["photo"][-1]["file_id"]
@@ -117,21 +110,18 @@ def forward_media_to_user(target_id, msg, prefix=""):
         return True
     return False
 
-
 def handle_message(msg):
     global active_client_id
     chat_id = msg["chat"]["id"]
 
-    # Игнорируем сообщения внутри самой группы (общение идёт только в личке)
     if chat_id < 0:
         return
 
     text = msg.get("text", "").strip()
     username = msg.get("from", {}).get("username", "")
 
-    # ================= ЛОГИКА ДЛЯ АДМИНА (ТЕБЯ) =================
+    # ================= ЛОГИКА ДЛЯ АДМИНА =================
     if chat_id == ADMIN_ID:
-        # 1. Пересланная карточка заявки из группы
         if "ЗАЯВКА №" in text and "[ID:" in text:
             oid = parse_forwarded_order(text)
             if oid:
@@ -142,7 +132,6 @@ def handle_message(msg):
                 send(ADMIN_ID, f"✅ Заявка №{oid} принята в работу!\nТеперь можешь писать сюда — сообщения уйдут клиенту.\n\n{card}", kb)
                 return
 
-        # 2. Показать текущую заявку
         if text == "📋 Показать заказ":
             if ADMIN_ID in admin_state and "order_id" in admin_state[ADMIN_ID]:
                 card, _ = format_order(admin_state[ADMIN_ID]["order_id"])
@@ -152,7 +141,6 @@ def handle_message(msg):
                 send(ADMIN_ID, "Нет активного заказа. Перешли заявку из группы или введи /order НОМЕР")
             return
 
-        # 3. Команда быстрого открытия заказа по номеру: /order 15
         if text.startswith("/order"):
             parts = text.split()
             if len(parts) == 2 and parts[1].isdigit():
@@ -166,7 +154,6 @@ def handle_message(msg):
                     send(ADMIN_ID, "Заявка не найдена. Перешли её из группы.")
             return
 
-        # 4. Нажата кнопка редактирования
         if text == "✏️ Изменить заказ":
             if ADMIN_ID not in admin_state or "order_id" not in admin_state[ADMIN_ID]:
                 send(ADMIN_ID, "Сначала перешли заявку из группы.")
@@ -182,7 +169,6 @@ def handle_message(msg):
             send(ADMIN_ID, f"Выбери, что изменить в заявке №{oid}:", kb)
             return
 
-        # 5. Выбор поля для изменения
         fields = {
             "Тариф": "tariff",
             "Предмет": "subject",
@@ -202,7 +188,6 @@ def handle_message(msg):
                 send(ADMIN_ID, f"Введи новое значение для поля «{text}»:")
                 return
 
-        # 6. Сохранение нового значения поля
         if ADMIN_ID in admin_state and admin_state[ADMIN_ID].get("step") == "enter_value":
             if text == "Отмена":
                 admin_state[ADMIN_ID].pop("step", None)
@@ -228,7 +213,6 @@ def handle_message(msg):
                     pass
             return
 
-        # 7. Ответ конкретному клиенту через Reply (Ответить)
         target_id = None
         if "reply_to_message" in msg:
             rep_text = msg["reply_to_message"].get("text", "") or msg["reply_to_message"].get("caption", "")
@@ -246,10 +230,9 @@ def handle_message(msg):
             target_id = active_client_id
 
         if not target_id:
-            send(ADMIN_ID, "Кому отправить? Перешли заявку из группы или ответь (Reply) на сообщение клиента.")
+            send(ADMIN_ID, "Бот работает! Кому отправить сообщение? Перешли заявку из группы или ответь (Reply) на сообщение клиента.")
             return
 
-        # Отправка медиа или текста клиенту
         if forward_media_to_user(target_id, msg, prefix="💬 Менеджер: "):
             send(ADMIN_ID, f"✓ Файл отправлен клиенту [ID:{target_id}]")
             return
@@ -270,3 +253,8 @@ def handle_message(msg):
                 card, _ = format_order(oid)
                 if card:
                     admin_state[ADMIN_ID] = {"order_id": oid}
+                    send(chat_id, f"Здравствуйте! Чат с менеджером по заявке №{oid} открыт.\nНапишите ваш вопрос или уточнение:")
+                    send(ADMIN_ID, f"🔔 Клиент @{username or 'без_ника'} [ID:{chat_id}] открыл чат по заявке!\n\n{card}", [["✏️ Изменить заказ", "📋 Показать заказ"]])
+                else:
+                    send(chat_id, f"Здравствуйте! Чат по заявке №{oid} открыт. Напишите ваше сообщение, менеджер скоро ответит:")
+                    send(ADMIN_ID, f"🔔 Клиент @{username or 'без_ника'} [ID:{chat_id}] перешёл по заявке №{oid}!\n(Перешли карточку заявки №{oid} из группы сюда, чтобы загрузить её в меню редактирования)")
