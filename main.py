@@ -760,6 +760,16 @@ print("================================", flush=True)
 print("       APEX SUPPORT BOT 2.0", flush=True)
 print("================================", flush=True)
 
+try:
+    info = api("getMe")
+    print("TELEGRAM CONNECTED:", info["username"], flush=True)
+
+    updates = api("getUpdates", {"timeout": 1})
+    print("TELEGRAM UPDATES:", len(updates), flush=True)
+
+except Exception as error:
+    print("TELEGRAM CONNECTION ERROR:", repr(error), flush=True)
+
 offset = 0
 
 while True:
