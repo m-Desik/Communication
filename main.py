@@ -1,56 +1,48 @@
 import sqlite3
 import time
 import requests
+import hmac
+import hashlib
 import re
-from datetime import datetime
 
 # =====================================
-# APEX SUPPORT BOT 2.0
+# APEX SUPPORT 2.0
 # =====================================
 
 SUPPORT_TOKEN = "9225400056:AAFvhY_RNF-xUnGavRRkTJhTgEcAxyD47kM"
 ADMIN_ID = 1466471916
-GROUP_ID = -1005663912319
 
-API = f"https://api.telegram.org/bot{SUPPORT_TOKEN}/"
+# ТОТ ЖЕ СЕКРЕТ, ЧТО И В ПЕРВОМ БОТЕ
+SHARED_SECRET = "158369"
+
+API = f"https://api.telegram.org/bot{SUPPORT_TOKEN.strip()}/"
 
 session = requests.Session()
 
-db = sqlite3.connect("support.db", check_same_thread=False)
+db = sqlite3.connect("support.db", timeout=30)
 db.execute("PRAGMA journal_mode=WAL")
 
-# =====================================
-# DATABASE
-# =====================================
-
 db.execute("""
-CREATE TABLE IF NOT EXISTS orders (
-    id INTEGER PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER,
     username TEXT,
-    tariff TEXT,
-    subject TEXT,
-    topic TEXT,
-    deadline TEXT,
-    details TEXT,
-    status TEXT
+    order_number TEXT,
+    status TEXT DEFAULT 'Открыт'
 )
 """)
 
 db.execute("""
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    order_id INTEGER,
-    user_id INTEGER,
+    ticket_id INTEGER,
     sender TEXT,
     message TEXT,
-    created_at TEXT
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
 )
 """)
 
 db.commit()
-
-admin_state = {}
 
 
 # =====================================
@@ -58,16 +50,10 @@ admin_state = {}
 # =====================================
 
 def api(method, data=None):
+    r = session.post(API + method, json=data or {}, timeout=(15, 45))
+    r.raise_for_status()
 
-    response = session.post(
-        API + method,
-        json=data or {},
-        timeout=(15, 45)
-    )
-
-    response.raise_for_status()
-
-    result = response.json()
+    result = r.json()
 
     if not result.get("ok"):
         raise RuntimeError(result)
@@ -76,11 +62,7 @@ def api(method, data=None):
 
 
 def send(chat_id, text, keyboard=None):
-
-    data = {
-        "chat_id": chat_id,
-        "text": text
-    }
+    data = {"chat_id": chat_id, "text": text}
 
     if keyboard:
         data["reply_markup"] = {
@@ -92,690 +74,362 @@ def send(chat_id, text, keyboard=None):
 
 
 # =====================================
-# MESSAGE HISTORY
+# ORDER SIGNATURE CHECK
 # =====================================
 
-def save_message(order_id, user_id, sender, message):
+def verify_order_payload(payload):
+    match = re.fullmatch(
+        r"o_(APEX-\d{6})_(\d+)_([a-f0-9]{16})",
+        payload
+    )
 
+    if not match:
+        return None
+
+    order_number, user_id, signature = match.groups()
+
+    raw = f"order|{order_number}|{user_id}"
+
+    expected = hmac.new(
+        SHARED_SECRET.encode(),
+        raw.encode(),
+        hashlib.sha256
+    ).hexdigest()[:16]
+
+    if not hmac.compare_digest(signature, expected):
+        return None
+
+    return order_number, int(user_id)
+
+
+# =====================================
+# TICKETS
+# =====================================
+
+def get_ticket(user_id):
+    return db.execute("""
+        SELECT * FROM tickets
+        WHERE user_id=? AND status='Открыт'
+        ORDER BY id DESC LIMIT 1
+    """, (user_id,)).fetchone()
+
+
+def create_ticket(user_id, username, order_number=None):
+    cursor = db.execute("""
+        INSERT INTO tickets (user_id, username, order_number)
+        VALUES (?, ?, ?)
+    """, (user_id, username, order_number))
+
+    db.commit()
+
+    return cursor.lastrowid
+
+
+def save_message(ticket_id, sender, message):
     db.execute("""
-        INSERT INTO messages
-        (order_id, user_id, sender, message, created_at)
-        VALUES (?, ?, ?, ?, ?)
-    """, (
-        order_id,
-        user_id,
-        sender,
-        message,
-        datetime.now().isoformat(timespec="seconds")
-    ))
+        INSERT INTO messages (ticket_id, sender, message)
+        VALUES (?, ?, ?)
+    """, (ticket_id, sender, message))
 
     db.commit()
 
 
 # =====================================
-# ORDERS
+# MESSAGE TAGS
 # =====================================
 
-def get_order(order_id):
-
-    return db.execute(
-        "SELECT * FROM orders WHERE id = ?",
-        (order_id,)
-    ).fetchone()
-
-
-def format_order(order_id):
-
-    row = get_order(order_id)
-
-    if not row:
-        return None
-
+def ticket_header(ticket):
     return (
-        f"📋 ЗАЯВКА №{row[0]}\n"
-        f"Статус: {row[8]}\n\n"
-        f"Клиент: @{row[2] or 'нет'}\n"
-        f"ID: {row[1]}\n"
-        f"Тариф: {row[3]}\n"
-        f"Предмет: {row[4]}\n"
-        f"Тема: {row[5]}\n"
-        f"Срок: {row[6]}\n"
-        f"Пожелания: {row[7]}"
+        f"💬 ОБРАЩЕНИЕ №{ticket[0]}\n"
+        f"Клиент: @{ticket[2] or 'без ника'}\n"
+        f"[ID:{ticket[1]}]\n"
+        f"[ОБРАЩЕНИЕ:{ticket[0]}]\n"
+        f"[ЗАКАЗ:{ticket[3] or 'НЕТ'}]"
     )
 
 
-def parse_order(text):
+def extract_client(message):
+    content = message.get("text", "") or message.get("caption", "")
 
-    try:
+    match = re.search(r"\[ID:(\d+)\]", content)
 
-        lines = [
-            line.strip()
-            for line in text.splitlines()
-            if line.strip()
-        ]
-
-        match = re.search(r"ЗАЯВКА\s*№\s*(\d+)", text)
-
-        if not match:
-            return None
-
-        order_id = int(match.group(1))
-
-        user_match = re.search(r"\[ID:\s*(\d+)\]", text)
-
-        if not user_match:
-            return None
-
-        user_id = int(user_match.group(1))
-
-        username_match = re.search(r"@([a-zA-Z0-9_]+)", text)
-
-        username = username_match.group(1) if username_match else ""
-
-        fields = {}
-
-        for line in lines:
-
-            if ":" in line:
-
-                key, value = line.split(":", 1)
-
-                fields[key.strip()] = value.strip()
-
-        db.execute("""
-            INSERT OR REPLACE INTO orders
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            order_id,
-            user_id,
-            username,
-            fields.get("Тариф", "-"),
-            fields.get("Предмет", "-"),
-            fields.get("Тема", "-"),
-            fields.get("Срок", "-"),
-            fields.get("Пожелания", "-"),
-            fields.get("Статус", "В работе")
-        ))
-
-        db.commit()
-
-        return order_id
-
-    except Exception as error:
-
-        print("ORDER ERROR:", error, flush=True)
-
+    if not match:
         return None
 
-
-# =====================================
-# CLIENT IDENTIFICATION
-# =====================================
-
-def extract_client_id(message):
-
-    content = (
-        message.get("text", "")
-        or message.get("caption", "")
-    )
-
-    match = re.search(r"\[ID:\s*(\d+)\]", content)
-
-    if match:
-        return int(match.group(1))
-
-    return None
+    return int(match.group(1))
 
 
-def extract_order_id(message):
+def extract_ticket_id(message):
+    content = message.get("text", "") or message.get("caption", "")
 
-    content = (
-        message.get("text", "")
-        or message.get("caption", "")
-    )
+    match = re.search(r"\[ОБРАЩЕНИЕ:(\d+)\]", content)
 
-    match = re.search(r"\[ЗАЯВКА:\s*(\d+)\]", content)
-
-    if match:
-        return int(match.group(1))
-
-    return None
+    return int(match.group(1)) if match else None
 
 
 # =====================================
-# MEDIA TRANSFER
+# MEDIA
 # =====================================
 
-MEDIA_TYPES = {
+MEDIA = {
     "photo": "sendPhoto",
     "document": "sendDocument",
     "voice": "sendVoice",
     "video": "sendVideo",
     "audio": "sendAudio",
-    "animation": "sendAnimation",
-    "video_note": "sendVideoNote",
-    "sticker": "sendSticker"
+    "animation": "sendAnimation"
 }
 
 
-def forward_media(target_id, message, prefix=""):
-
-    for media_type, method in MEDIA_TYPES.items():
-
-        if media_type not in message:
+def forward_media(target, msg, prefix=""):
+    for media_type, method in MEDIA.items():
+        if media_type not in msg:
             continue
 
-        item = message[media_type]
+        item = msg[media_type]
 
-        if media_type == "photo":
-            file_id = item[-1]["file_id"]
+        file_id = item[-1]["file_id"] if media_type == "photo" else item["file_id"]
 
-        elif media_type == "video_note":
-            file_id = item["file_id"]
-
-        elif media_type == "sticker":
-            file_id = item["file_id"]
-
-        else:
-            file_id = item["file_id"]
+        caption = (prefix + msg.get("caption", ""))[:1024]
 
         data = {
-            "chat_id": target_id,
+            "chat_id": target,
             media_type: file_id
         }
 
-        caption = message.get("caption", "")
-
-        if media_type not in ("sticker", "video_note"):
-            if prefix or caption:
-                data["caption"] = (prefix + caption)[:1024]
+        if caption:
+            data["caption"] = caption
 
         api(method, data)
-
         return True
 
     return False
 
 
 # =====================================
-# ADMIN NOTIFICATIONS
+# CLIENT START
 # =====================================
 
-def notify_admin(order_id, user_id, username, message):
-
-    text = (
-        f"📩 НОВОЕ СООБЩЕНИЕ\n\n"
-        f"Заявка: №{order_id or 'не указана'}\n"
-        f"Клиент: @{username or 'без ника'}\n"
-        f"Сообщение:\n{message}\n\n"
-        f"[ID:{user_id}]"
-    )
-
-    if order_id:
-        text += f"\n[ЗАЯВКА:{order_id}]"
-
-    send(ADMIN_ID, text)
-
-
-# =====================================
-# ADMIN ORDER MANAGEMENT
-# =====================================
-
-def show_admin_keyboard():
-
-    return [
-        ["✏️ Изменить заказ", "📋 Показать заказ"],
-        ["💬 История переписки"]
-    ]
-
-
-def handle_admin(message):
-
-    text = message.get("text", "").strip()
-
-    # Получение заявки, пересланной менеджером
-
-    if "ЗАЯВКА" in text and "[ID:" in text:
-
-        order_id = parse_order(text)
-
-        if order_id:
-
-            admin_state[ADMIN_ID] = {
-                "order_id": order_id
-            }
-
-            card = format_order(order_id)
-
-            send(
-                ADMIN_ID,
-                f"✅ Заявка №{order_id} принята!\n\n"
-                f"{card}\n"
-                f"[ID:{get_order(order_id)[1]}]\n"
-                f"[ЗАЯВКА:{order_id}]",
-                show_admin_keyboard()
-            )
-
-        return
-
-    state = admin_state.get(ADMIN_ID, {})
-
-    order_id = state.get("order_id")
-
-    if text == "📋 Показать заказ":
-
-        if order_id:
-
-            row = get_order(order_id)
-
-            card = format_order(order_id)
-
-            if row and card:
-                send(
-                    ADMIN_ID,
-                    card + f"\n[ID:{row[1]}]\n[ЗАЯВКА:{order_id}]",
-                    show_admin_keyboard()
-                )
-
-        else:
-
-            send(ADMIN_ID, "Сначала выбери заявку.")
-
-        return
-
-    if text == "💬 История переписки":
-
-        if not order_id:
-            send(ADMIN_ID, "Нет выбранной заявки.")
-            return
-
-        rows = db.execute("""
-            SELECT sender, message, created_at
-            FROM messages
-            WHERE order_id = ?
-            ORDER BY id DESC
-            LIMIT 30
-        """, (order_id,)).fetchall()
-
-        if not rows:
-            send(ADMIN_ID, "История пока пустая.")
-            return
-
-        history = "💬 ИСТОРИЯ ПЕРЕПИСКИ\n\n"
-
-        for sender, content, created in reversed(rows):
-
-            history += (
-                f"{created}\n"
-                f"{sender}: {content[:500]}\n\n"
-            )
-
-        row = get_order(order_id)
-
-        send(
-            ADMIN_ID,
-            history[:4000] +
-            f"\n[ID:{row[1]}]\n[ЗАЯВКА:{order_id}]"
-        )
-
-        return
-
-    if text == "✏️ Изменить заказ":
-
-        if not order_id:
-            send(ADMIN_ID, "Сначала выбери заявку.")
-            return
-
-        admin_state[ADMIN_ID]["step"] = "choose_field"
-
-        send(
-            ADMIN_ID,
-            f"Что изменить в заявке №{order_id}?",
-            [
-                ["Тариф", "Предмет"],
-                ["Тема", "Срок"],
-                ["Пожелания", "Статус"],
-                ["Отмена"]
-            ]
-        )
-
-        return
-
-    fields = {
-        "Тариф": "tariff",
-        "Предмет": "subject",
-        "Тема": "topic",
-        "Срок": "deadline",
-        "Пожелания": "details",
-        "Статус": "status"
-    }
-
-    if state.get("step") == "choose_field":
-
-        if text == "Отмена":
-
-            admin_state[ADMIN_ID] = {
-                "order_id": order_id
-            }
-
-            send(ADMIN_ID, "Изменение отменено.", show_admin_keyboard())
-
-            return
-
-        if text in fields:
-
-            admin_state[ADMIN_ID]["field"] = fields[text]
-            admin_state[ADMIN_ID]["step"] = "enter_value"
-
-            send(ADMIN_ID, f"Введи новое значение для поля «{text}».")
-
-            return
-
-    if state.get("step") == "enter_value":
-
-        if text == "Отмена":
-
-            admin_state[ADMIN_ID] = {
-                "order_id": order_id
-            }
-
-            send(ADMIN_ID, "Изменение отменено.", show_admin_keyboard())
-
-            return
-
-        field = state["field"]
-
-        db.execute(
-            f"UPDATE orders SET {field} = ? WHERE id = ?",
-            (text, order_id)
-        )
-
-        db.commit()
-
-        row = get_order(order_id)
-
-        admin_state[ADMIN_ID] = {
-            "order_id": order_id
-        }
-
-        card = format_order(order_id)
-
-        send(
-            ADMIN_ID,
-            f"✅ Заявка №{order_id} обновлена!\n\n"
-            f"{card}\n"
-            f"[ID:{row[1]}]\n"
-            f"[ЗАЯВКА:{order_id}]",
-            show_admin_keyboard()
-        )
-
-        send(
-            row[1],
-            f"ℹ️ Менеджер обновил вашу заявку №{order_id}:\n\n"
-            f"{card}"
-        )
-
-        if GROUP_ID:
-
-            try:
-                send(
-                    GROUP_ID,
-                    f"🔄 ОБНОВЛЕНИЕ ЗАЯВКИ №{order_id}:\n\n{card}"
-                )
-            except Exception as error:
-                print("GROUP ERROR:", error)
-
-        return
-
-    # Ответ менеджера через Reply
-
-    reply = message.get("reply_to_message")
-
-    if not reply:
-
-        send(
-            ADMIN_ID,
-            "Чтобы ответить клиенту, используй Reply "
-            "на его сообщении."
-        )
-
-        return
-
-    target_id = extract_client_id(reply)
-
-    if not target_id:
-
-        send(
-            ADMIN_ID,
-            "Не удалось определить клиента. "
-            "Ответь на уведомление с ID клиента."
-        )
-
-        return
-
-    reply_order = extract_order_id(reply)
-
-    if reply_order:
-
-        order = get_order(reply_order)
-
-        if not order or order[1] != target_id:
-
-            send(ADMIN_ID, "Ошибка: заявка не принадлежит этому клиенту.")
-
-            return
-
-    content = text or message.get("caption", "[Медиафайл]")
-
-    try:
-
-        if forward_media(
-            target_id,
-            message,
-            prefix="💬 Менеджер: "
-        ):
-
-            save_message(
-                reply_order,
-                target_id,
-                "Менеджер",
-                content
-            )
-
-        elif text and not text.startswith("/"):
-
-            send(
-                target_id,
-                f"💬 Менеджер:\n{text}"
-            )
-
-            save_message(
-                reply_order,
-                target_id,
-                "Менеджер",
-                text
-            )
-
-        else:
-            return
-
-        send(ADMIN_ID, f"✅ Сообщение отправлено клиенту [ID:{target_id}]")
-
-    except Exception as error:
-
-        send(ADMIN_ID, f"❌ Ошибка отправки: {error}")
-
-
-# =====================================
-# CLIENT MESSAGES
-# =====================================
-
-def handle_client(message):
-
-    chat_id = message["chat"]["id"]
-
-    text = message.get("text", "").strip()
-
+def start_client(message):
+    user_id = message["chat"]["id"]
     username = message.get("from", {}).get("username", "")
 
-    order_id = None
+    text = message.get("text", "")
+    parts = text.split(maxsplit=1)
 
-    if text.startswith("/start"):
+    order_number = None
 
-        parts = text.split()
+    if len(parts) == 2:
+        result = verify_order_payload(parts[1])
 
-        if len(parts) == 2 and parts[1].startswith("order_"):
+        if not result:
+            send(user_id, "❌ Ссылка недействительна.")
+            return
 
-            value = parts[1][6:]
+        order_number, owner_id = result
 
-            if value.isdigit():
+        if owner_id != user_id:
+            send(user_id, "❌ Эта ссылка предназначена другому клиенту.")
+            return
 
-                order_id = int(value)
+    ticket = get_ticket(user_id)
 
-                order = get_order(order_id)
+    if ticket:
+        if order_number and ticket[3] != order_number:
+            ticket_id = create_ticket(user_id, username, order_number)
+        else:
+            ticket_id = ticket[0]
+    else:
+        ticket_id = create_ticket(user_id, username, order_number)
 
-                if not order:
+    ticket = db.execute(
+        "SELECT * FROM tickets WHERE id=?",
+        (ticket_id,)
+    ).fetchone()
 
-                    send(chat_id, "❌ Заявка не найдена.")
+    send(
+        user_id,
+        f"Здравствуйте! Чат APEX SUPPORT открыт.\n"
+        f"Номер обращения: {ticket_id}\n"
+        f"Заказ: {order_number or 'Общий вопрос'}\n\n"
+        "Напишите сообщение менеджеру.\n"
+        "Чтобы закрыть обращение, нажмите кнопку.",
+        [["Закрыть обращение"]]
+    )
 
-                    return
+    send(
+        ADMIN_ID,
+        "🔔 НОВЫЙ ЧАТ APEX\n\n"
+        + ticket_header(ticket)
+        + "\n\nЧтобы ответить, используй Reply."
+    )
 
-                if order[1] != chat_id:
 
-                    send(chat_id, "❌ Эта заявка принадлежит другому клиенту.")
+# =====================================
+# CLIENT MESSAGE
+# =====================================
 
-                    return
+def handle_client(msg):
+    user_id = msg["chat"]["id"]
 
-                send(
-                    chat_id,
-                    f"Здравствуйте! Чат по заявке №{order_id} открыт.\n"
-                    f"Напишите ваше сообщение."
-                )
+    text = msg.get("text", "").strip()
 
-                notify_admin(
-                    order_id,
-                    chat_id,
-                    username,
-                    "Клиент открыл чат поддержки."
-                )
+    if text == "Закрыть обращение":
+        ticket = get_ticket(user_id)
 
-                return
+        if not ticket:
+            send(user_id, "Открытого обращения нет.")
+            return
 
-        send(
-            chat_id,
-            "Здравствуйте! Это служба поддержки APEX.\n\n"
-            "Напишите ваше сообщение, и менеджер ответит вам."
+        db.execute(
+            "UPDATE tickets SET status='Закрыт' WHERE id=?",
+            (ticket[0],)
         )
+        db.commit()
 
-        notify_admin(
-            None,
-            chat_id,
-            username,
-            text or "Клиент запустил бота."
-        )
-
+        send(user_id, "Обращение закрыто. Спасибо!")
+        send(ADMIN_ID, f"Обращение №{ticket[0]} закрыто клиентом.")
         return
 
-    # Определяем заявку по базе данных
+    ticket = get_ticket(user_id)
 
-    orders = db.execute("""
-        SELECT id FROM orders
-        WHERE user_id = ?
-        ORDER BY id DESC
-        LIMIT 1
-    """, (chat_id,)).fetchone()
+    if not ticket:
+        send(user_id, "Открой чат командой /start.")
+        return
 
-    if orders:
-        order_id = orders[0]
-
-    content = text or message.get("caption", "[Медиафайл]")
+    content = text or msg.get("caption", "[Медиафайл]")
 
     if forward_media(
         ADMIN_ID,
-        message,
-        prefix=(
-            f"👤 @{username or 'Клиент'} "
-            f"[ID:{chat_id}] "
-            f"[ЗАЯВКА:{order_id}]\n"
-        )
+        msg,
+        prefix=ticket_header(ticket) + "\n\n👤 Клиент: "
     ):
-
-        save_message(
-            order_id,
-            chat_id,
-            "Клиент",
-            content
-        )
-
+        save_message(ticket[0], "Клиент", content)
         return
 
     if text:
-
-        notify_admin(
-            order_id,
-            chat_id,
-            username,
-            text
+        send(
+            ADMIN_ID,
+            ticket_header(ticket) + "\n\n"
+            f"👤 Сообщение клиента:\n{text}\n\n"
+            "Ответь через Reply."
         )
 
-        save_message(
-            order_id,
-            chat_id,
-            "Клиент",
-            text
+        save_message(ticket[0], "Клиент", text)
+
+
+# =====================================
+# ADMIN REPLY
+# =====================================
+
+def handle_admin(msg):
+    text = msg.get("text", "").strip()
+
+    if text.startswith("/close "):
+        parts = text.split()
+
+        if len(parts) != 2 or not parts[1].isdigit():
+            send(ADMIN_ID, "Формат: /close НОМЕР")
+            return
+
+        ticket_id = int(parts[1])
+
+        ticket = db.execute(
+            "SELECT * FROM tickets WHERE id=? AND status='Открыт'",
+            (ticket_id,)
+        ).fetchone()
+
+        if not ticket:
+            send(ADMIN_ID, "Обращение не найдено.")
+            return
+
+        db.execute(
+            "UPDATE tickets SET status='Закрыт' WHERE id=?",
+            (ticket_id,)
         )
+        db.commit()
+
+        send(ticket[1], f"Менеджер закрыл обращение №{ticket_id}.")
+        send(ADMIN_ID, f"Обращение №{ticket_id} закрыто.")
+        return
+
+    reply = msg.get("reply_to_message")
+
+    if not reply:
+        send(
+            ADMIN_ID,
+            "Для ответа клиенту используй Reply на его сообщении."
+        )
+        return
+
+    user_id = extract_client(reply)
+    ticket_id = extract_ticket_id(reply)
+
+    if not user_id or not ticket_id:
+        send(ADMIN_ID, "Не удалось определить клиента. Ответь на уведомление поддержки.")
+        return
+
+    ticket = db.execute(
+        "SELECT * FROM tickets WHERE id=? AND user_id=? AND status='Открыт'",
+        (ticket_id, user_id)
+    ).fetchone()
+
+    if not ticket:
+        send(ADMIN_ID, "Обращение закрыто или не найдено.")
+        return
+
+    content = text or msg.get("caption", "[Медиафайл]")
+
+    try:
+        if forward_media(user_id, msg, "💬 Менеджер: "):
+            save_message(ticket_id, "Менеджер", content)
+
+        elif text and not text.startswith("/"):
+            send(user_id, "💬 Менеджер:\n" + text)
+            save_message(ticket_id, "Менеджер", text)
+
+        else:
+            return
+
+        send(ADMIN_ID, f"✅ Отправлено клиенту. Обращение №{ticket_id}")
+
+    except Exception as e:
+        send(ADMIN_ID, f"❌ Ошибка: {e}")
 
 
 # =====================================
 # MAIN HANDLER
 # =====================================
 
-def handle_message(message):
+def handle_message(msg):
+    chat_id = msg["chat"]["id"]
 
-    chat_id = message["chat"]["id"]
-
-    # Администратор
+    text = msg.get("text", "").strip()
 
     if chat_id == ADMIN_ID:
-
-        handle_admin(message)
-
+        handle_admin(msg)
         return
-
-    # Остальные групповые чаты игнорируем
 
     if chat_id < 0:
         return
 
-    # Клиент
+    if text.startswith("/start"):
+        start_client(msg)
+        return
 
-    handle_client(message)
+    handle_client(msg)
 
 
 # =====================================
 # START
 # =====================================
 
-print("================================", flush=True)
-print("       APEX SUPPORT BOT 2.0", flush=True)
-print("================================", flush=True)
-
-try:
-    info = api("getMe")
-    print("TELEGRAM CONNECTED:", info["username"], flush=True)
-
-    updates = api("getUpdates", {"timeout": 1})
-    print("TELEGRAM UPDATES:", len(updates), flush=True)
-
-except Exception as error:
-    print("TELEGRAM CONNECTION ERROR:", repr(error), flush=True)
+print("APEX SUPPORT STARTED", flush=True)
 
 offset = 0
 
 while True:
-
     try:
-
         updates = api(
             "getUpdates",
             {
@@ -786,25 +440,14 @@ while True:
         )
 
         for update in updates:
-
             offset = update["update_id"] + 1
 
             if "message" in update:
-
                 try:
-
                     handle_message(update["message"])
+                except Exception as e:
+                    print("MESSAGE ERROR:", repr(e), flush=True)
 
-                except Exception as error:
-
-                    print(
-                        "MESSAGE ERROR:",
-                        error,
-                        flush=True
-                    )
-
-    except Exception as error:
-
-        print("BOT ERROR:", error, flush=True)
-
+    except Exception as e:
+        print("BOT ERROR:", repr(e), flush=True)
         time.sleep(5)
